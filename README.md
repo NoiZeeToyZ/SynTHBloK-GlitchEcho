@@ -3,7 +3,7 @@
 A free VCV Rack 2 module by **NoiZee ToyZ**, part of **[SynTHBloK](https://github.com/NoiZeeToyZ/SynTHBloK)**.
 
 > **To use it, install SynTHBloK.** This repo shows the module's code, pictures and history. The module itself ships
-> in SynTHBloK 2.4.1, the one free plugin with all 31 NoiZee ToyZ modules, so it never shows up twice in your rack.
+> in SynTHBloK 2.4.3, the one free plugin with all 31 NoiZee ToyZ modules, so it never shows up twice in your rack.
 > In VCV Rack: **Library**, search **SynTHBloK**, **Add**. Or download it from the [SynTHBloK releases](https://github.com/NoiZeeToyZ/SynTHBloK/releases).
 
 <img src="images/GlitchEcho.png" height="380" alt="GLITCH-ECHO in VCV Rack">
@@ -63,7 +63,7 @@ On a Maschine JAM, the top row of pads plays the eight pads here. The first two 
 
 ## In this repo
 
-Module: **GLITCH-ECHO**. Code as in SynTHBloK 2.4.1:
+Module: **GLITCH-ECHO**. Code as in SynTHBloK 2.4.3:
 
 - [`src/BoldFont.hpp`](src/BoldFont.hpp)
 - [`src/Echo_dsp.hpp`](src/Echo_dsp.hpp)
@@ -78,6 +78,8 @@ Module: **GLITCH-ECHO**. Code as in SynTHBloK 2.4.1:
 - [`src/JamOwner.hpp`](src/JamOwner.hpp)
 - [`src/Matrix8_ui.hpp`](src/Matrix8_ui.hpp)
 - [`src/NztGrayKnob.hpp`](src/NztGrayKnob.hpp)
+- [`src/NztLook.hpp`](src/NztLook.hpp)
+- [`src/NztSoftKey.hpp`](src/NztSoftKey.hpp)
 - [`src/NztTitleFont.hpp`](src/NztTitleFont.hpp)
 - [`src/OledUi.hpp`](src/OledUi.hpp)
 - [`src/PolishTheme.hpp`](src/PolishTheme.hpp)
