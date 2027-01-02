@@ -54,6 +54,11 @@ struct ZeroBuf {
 };
 inline void swap(ZeroBuf& a, ZeroBuf& b) noexcept { a.swap(b); }
 
+struct EcMemo {
+    float in = NAN, out = 0.f;
+    template <typename F> float operator()(float x, F f) { if (!(x == in)) { in = x; out = f(x); } return out; }
+};
+
 struct M8Delay {
     std::vector<float> bl, br;
     int pos = 0;
@@ -81,9 +86,9 @@ struct M8Delay {
 
 struct M8Reverb {
     struct Comb { std::vector<float> b; int i = 0; float lp = 0.f;
-        float process(float x, float fb, float damp) { float y = b[i]; lp = y + (lp - y) * damp; b[i] = x + lp * fb; i = (i + 1) % (int)b.size(); return y; } };
+        float process(float x, float fb, float damp) { float y = b[i]; lp = y + (lp - y) * damp; b[i] = x + lp * fb; if (++i >= (int)b.size()) i = 0; return y; } };
     struct AllPass { std::vector<float> b; int i = 0;
-        float process(float x) { float y = b[i]; b[i] = x + y * 0.5f; i = (i + 1) % (int)b.size(); return y - x; } };
+        float process(float x) { float y = b[i]; b[i] = x + y * 0.5f; if (++i >= (int)b.size()) i = 0; return y - x; } };
     Comb cl[4], cr[4];
     AllPass al[2], ar[2];
     bool ready = false;
@@ -142,6 +147,8 @@ struct EchoEngine {
     float drift = 0.f, driftT = 0.f, driftTimer = 0.f, env = 0.f;
     uint32_t rng = 0x9e3779b9u;
     M8Reverb rev;
+    EcMemo mGlide[2], mTone[4], mLp, mHp, mEnv[2];
+    float memoSr = 0.f;
 
     void init(float sampleRate) {
         sr = sampleRate;
@@ -159,18 +166,18 @@ struct EchoEngine {
     }
     float coef(float hz) const { return 1.f - std::exp(-2.f * float(M_PI) * std::min(hz, 0.45f * sr) / sr); }
 
-    void process(float inL, float inR, const EchoParams& p, float sampleRate, float& oL, float& oR) {
-        if (sampleRate != sr) init(sampleRate);
-        const int t = p.type;
+    inline __attribute__((always_inline)) bool tick(const EchoParams& p, float& depth) {
         const float dt = 1.f / sr;
-        bool tapeLike = t == ET_TAPE || t == ET_SPACE;
-
-        float gl = t == ET_CLASSIC ? 0.0002f : 1.f - std::exp(-dt / (tapeLike ? 0.35f : 0.06f));
+        const int t = p.type;
+        const bool tapeLike = t == ET_TAPE || t == ET_SPACE;
+        if (memoSr != sr) { memoSr = sr; for (EcMemo* m : {&mGlide[0], &mGlide[1], &mLp, &mHp, &mEnv[0], &mEnv[1]}) m->in = NAN; }
+        float gl = t == ET_CLASSIC ? 0.0002f : mGlide[tapeLike](dt, [&](float d) { return 1.f - std::exp(-d / (tapeLike ? 0.35f : 0.06f)); });
         time += (clamp(p.time, 0.02f, 7.f) - time) * gl;
         if (p.time2 > 0.f) time2 = time2 > 0.f ? time2 + (clamp(p.time2, 0.02f, 7.f) - time2) * gl : p.time2;
         else time2 = 0.f;
 
-        float depth = p.mod * 0.004f, rate = 0.7f;
+        depth = p.mod * 0.004f;
+        float rate = 0.7f;
         if (t == ET_2290MOD) { depth = (0.3f + 0.7f * p.mod) * 0.005f; rate = 0.8f + 2.f * p.mod; }
         else if (t == ET_ANALOG) { depth = 0.0002f + p.mod * 0.002f; rate = 0.35f + p.mod; }
         else if (tapeLike) { depth = (0.15f + p.mod) * 0.003f; rate = 0.55f; }
@@ -180,18 +187,59 @@ struct EchoEngine {
         driftTimer -= dt;
         if (driftTimer <= 0.f) { driftT = rand01() * 2.f - 1.f; driftTimer = 0.2f + 0.6f * rand01(); }
         drift += (driftT - drift) * (3.f * dt);
+        revPh += 1.f / std::max(time * sr, 64.f);
+        if (revPh >= 1.f) revPh -= 1.f;
+        bool sh = false;
+        if (t == ET_LOFI) {
+            holdPh += 6000.f * mTone[3](2.f * p.tone - 1.f, [](float x) { return std::pow(2.f, x); }) * dt;
+            if (holdPh >= 1.f) { holdPh -= 1.f; sh = true; }
+        }
+        return sh;
+    }
+    void rest(const EchoParams& p) {
+        float depth = 0.f;
+        tick(p, depth);
+        const float dt = 1.f / sr;
+        buf[0].write(0.f); buf[1].write(0.f);
+        if (p.type == ET_CRYSTAL) { oct[0].write(0.f); oct[1].write(0.f); octPh += 1.f / (0.05f * sr); if (octPh >= 1.f) octPh -= 1.f; }
+        if (p.type == ET_DYNAMIC) env -= env * mEnv[0](dt, [](float d) { return 1.f - std::exp(-d / 0.3f); });
+    }
+    bool still() const {
+        const int i = (buf[0].pos - 1) & buf[0].mask;
+        return std::fabs(buf[0].b[i]) < 1e-7f && std::fabs(buf[1].b[i]) < 1e-7f;
+    }
+    int span() const { return buf[0].mask + 1; }
+    bool wipe(int from, int n) {
+        for (int c = 0; c < 2; c++) {
+            const int e = std::min((int)buf[c].b.size(), from + n), o = std::min((int)oct[c].b.size(), from + n);
+            for (int i = from; i < e; i++) buf[c].b[i] = 0.f;
+            for (int i = from; i < o; i++) oct[c].b[i] = 0.f;
+            lp[c] = hp[c] = cls[c] = hold[c] = 0.f;
+        }
+        rev.ready = false;
+        env = 0.f;
+        return from + n >= span();
+    }
+
+    void process(float inL, float inR, const EchoParams& p, float sampleRate, float& oL, float& oR) {
+        if (sampleRate != sr) init(sampleRate);
+        const int t = p.type;
+        const float dt = 1.f / sr;
+        bool tapeLike = t == ET_TAPE || t == ET_SPACE;
+
+        float depth = 0.f;
+        const bool sh = tick(p, depth);
         float mod[2];
+        const float flutS = tapeLike ? std::sin(2.f * float(M_PI) * flut) : 0.f;
         for (int c = 0; c < 2; c++) {
             float ph = 2.f * float(M_PI) * (lfo + 0.25f * c);
-            mod[c] = depth * (0.5f + 0.5f * std::sin(ph));
-            if (tapeLike) mod[c] += 0.00012f * (1.f + std::sin(2.f * float(M_PI) * flut)) + 0.0006f * (0.5f + p.mod) * (1.f + drift);
+            mod[c] = depth > 0.f ? depth * (0.5f + 0.5f * std::sin(ph)) : 0.f;
+            if (tapeLike) mod[c] += 0.00012f * (1.f + flutS) + 0.0006f * (0.5f + p.mod) * (1.f + drift);
             if (t == ET_ANALOG) mod[c] += 0.0002f * (1.f + drift);
         }
 
         float wet[2], raw[2];
         float T = time * sr;
-        revPh += 1.f / std::max(T, 64.f);
-        if (revPh >= 1.f) revPh -= 1.f;
         for (int c = 0; c < 2; c++) {
             float d = T + mod[c] * sr;
             if (t == ET_SLAP && c == 1) d += 0.007f * sr;
@@ -219,18 +267,17 @@ struct EchoEngine {
         static const float kDrive[ET_NUM] = {0.f, 0.f, 0.f, 1.4f, 1.8f, 2.2f, 0.f, 0.f, 0.f, 1.3f, 0.f, 1.5f};
         float tf = 2.f * p.tone - 1.f;
         float lpHz = t == ET_ANALOG ? 1200.f + 4500.f / (1.f + 2.f * time) : kLp[t];
-        float aLp = coef(clamp(lpHz * std::pow(4.f, tf), 150.f, 18000.f));
-        float aHp = coef(kHp[t] * (tf > 0.f ? std::pow(8.f, tf) : 1.f));
-        float drive = kDrive[t];
-        bool sh = false;
-        if (t == ET_LOFI) {
-            holdPh += 6000.f * std::pow(2.f, tf) * dt;
-            if (holdPh >= 1.f) { holdPh -= 1.f; sh = true; }
+        float aLp = 0.f, aHp = 0.f, clsK = 0.f;
+        if (t == ET_CLASSIC) clsK = mTone[0](tf, [](float x) { return clamp(0.35f * std::pow(2.5f, x), 0.02f, 1.f); });
+        else {
+            aLp = mLp(clamp(lpHz * mTone[1](tf, [](float x) { return std::pow(4.f, x); }), 150.f, 18000.f), [&](float hz) { return coef(hz); });
+            aHp = mHp(kHp[t] * (tf > 0.f ? mTone[2](tf, [](float x) { return std::pow(8.f, x); }) : 1.f), [&](float hz) { return coef(hz); });
         }
+        float drive = kDrive[t];
         float y[2], fbs[2];
         for (int c = 0; c < 2; c++) {
             if (t == ET_CLASSIC) {
-                cls[c] += (wet[c] - cls[c]) * clamp(0.35f * std::pow(2.5f, tf), 0.02f, 1.f);
+                cls[c] += (wet[c] - cls[c]) * clsK;
                 y[c] = wet[c]; fbs[c] = cls[c];
                 continue;
             }
@@ -275,7 +322,7 @@ struct EchoEngine {
         if (t == ET_DYNAMIC) {
 
             float lvl = std::max(std::fabs(inL), std::fabs(inR));
-            env += (lvl - env) * (1.f - std::exp(-dt / (lvl > env ? 0.005f : 0.3f)));
+            env += (lvl - env) * mEnv[lvl > env](dt, [&](float d) { return 1.f - std::exp(-d / (lvl > env ? 0.005f : 0.3f)); });
             float duck = 1.f / (1.f + 12.f * env);
             y[0] *= duck; y[1] *= duck;
         }
@@ -299,6 +346,7 @@ struct EchoLooper {
     State st = EMPTY;
     bool undoOk = false, undone = false;
     float gain = 0.f, sr = 44100.f;
+    EcMemo mGain;
     float peak[kPeaks] = {};
 
     bool locked = false;
@@ -597,7 +645,7 @@ struct EchoLooper {
             }
             return;
         }
-        gain += ((playing() ? 1.f : 0.f) - gain) * (1.f - std::exp(-1.f / (0.004f * sr)));
+        gain += ((playing() ? 1.f : 0.f) - gain) * mGain(sr, [](float s) { return 1.f - std::exp(-1.f / (0.004f * s)); });
         int L = playLen > 0 ? std::min(playLen, len) : len;
         if (L <= 0 || (!playing() && gain < 1e-4f)) return;
         if (pos >= L) pos = 0;

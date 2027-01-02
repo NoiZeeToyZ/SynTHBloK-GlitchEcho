@@ -1,4 +1,5 @@
 #pragma once
+#include "KnobMemo.hpp"
 
 #include "Echo_dsp.hpp"
 #include <cmath>
@@ -78,6 +79,8 @@ struct Engine {
     float gatePh = 0.f;
 
     float crushG = 0.f, holdL = 0.f, holdR = 0.f, holdPh = 0.f;
+    calc::Keep kBits, kTarget, kFilt, kSweep;
+    float sweepTarget = -1.f;
     float sweepAmt = 0.f;
     Svf svf[2];
 
@@ -193,7 +196,7 @@ struct Engine {
             holdPh += 1.f;
             if (holdPh >= factor) { holdPh -= factor; holdL = y[0]; holdR = y[1]; }
             float bits = 16.f - 12.f * P.bits;
-            float q = std::pow(2.f, bits - 1.f);
+            float q = kBits(bits, [](float b) { return calc::pow(2.f, b - 1.f); });
             float cl = std::round(holdL * 0.2f * q) / q * 5.f, cr = std::round(holdR * 0.2f * q) / q * 5.f;
             y[0] += (cl - y[0]) * crushG; y[1] += (cr - y[1]) * crushG;
         }
@@ -203,11 +206,12 @@ struct Engine {
         sweepAmt += ((P.sweep ? 1.f : 0.f) - sweepAmt) * std::min(1.f, dt / std::max(1e-3f, tSweep * 0.35f));
         {
             bool hp = P.sweepTo > 0.5f;
-            float target = hp ? 20.f * std::pow(2.f, 8.6f * (P.sweepTo - 0.5f) * 2.f) : 200.f * std::pow(2.f, 6.6f * P.sweepTo * 2.f);
+            float target = kTarget(P.sweepTo, [&](float s) { return hp ? 20.f * calc::pow(2.f, 8.6f * (s - 0.5f) * 2.f) : 200.f * calc::pow(2.f, 6.6f * s * 2.f); });
             float open = hp ? 20.f : 20000.f;
-            float fc = open * std::pow(target / open, sweepAmt);
+            if (target != sweepTarget) { sweepTarget = target; kSweep.in = NAN; }
+            float fc = open * kSweep(sweepAmt, [&](float s) { return calc::pow(target / open, s); });
             fc = std::min(fc, 0.45f * sr);
-            float g = std::tan(3.14159265f * fc / sr), k = 1.f / 0.85f;
+            float g = kFilt(fc / sr, [](float r) { return calc::tan(3.14159265f * r); }), k = 1.f / 0.85f;
             float mix = std::min(1.f, sweepAmt * 8.f);
             mix = mix * mix * (3.f - 2.f * mix);
             for (int c = 0; c < 2; c++) {
